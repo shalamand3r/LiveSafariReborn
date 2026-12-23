@@ -2,11 +2,8 @@
 
 static CGFloat const LSNeedleScale = 0.86;
 static CGFloat const LSDefaultNeedleRotation = M_PI_4;
-static CLLocationDegrees const LSHeadingFilter = 1.0;
-
-static NSString *LSRootPath(NSString *path) {
-	return [@"/var/jb" stringByAppendingString:path];
-}
+static CLLocationDegrees const LSHeadingFilter = 2.0;
+static NSTimeInterval const LSNeedleAnimationDuration = 0.25;
 
 static BOOL LSIsValidSize(CGSize size) {
 	return isfinite(size.width) && isfinite(size.height) && size.width > 0.0 && size.height > 0.0;
@@ -15,8 +12,8 @@ static BOOL LSIsValidSize(CGSize size) {
 static UIImage *LSLoadImage(NSString *basename) {
 	CGFloat scale = [UIScreen mainScreen].scale;
 	NSString *suffix = (scale >= 3.0) ? @"@3x" : @"@2x";
-	NSString *relativePath = [NSString stringWithFormat:@"/Library/Application Support/LiveSafariReborn/%@%@.png", basename, suffix];
-	UIImage *image = [[UIImage alloc] initWithContentsOfFile:LSRootPath(relativePath)];
+	NSString *path = [NSString stringWithFormat:@"/var/jb/Library/Application Support/LiveSafariReborn/%@%@.png", basename, suffix];
+	UIImage *image = [[UIImage alloc] initWithContentsOfFile:path];
 
 	if (image && image.scale != scale) {
 		UIImage *scaledImage = [[UIImage alloc] initWithCGImage:image.CGImage
@@ -47,12 +44,33 @@ static UIImage *LSNeedleImage(void) {
 	return image;
 }
 
+static UIImage *LSRoundedImage(CGImageRef cgImage, CGSize size, CGFloat scale, CGFloat cornerRadius) {
+	CALayer *layer = [CALayer layer];
+	layer.frame = CGRectMake(0.0, 0.0, size.width, size.height);
+	layer.contents = (id)cgImage;
+	layer.masksToBounds = YES;
+	layer.cornerCurve = kCACornerCurveContinuous;
+	layer.cornerRadius = cornerRadius;
+
+	UIGraphicsBeginImageContextWithOptions(size, NO, scale);
+	[layer renderInContext:UIGraphicsGetCurrentContext()];
+	UIImage *roundedImage = UIGraphicsGetImageFromCurrentImageContext();
+	UIGraphicsEndImageContext();
+	return roundedImage;
+}
+
+static CGAffineTransform LSNeedleTransform(CGFloat rotation) {
+	return CGAffineTransformRotate(CGAffineTransformMakeScale(LSNeedleScale, LSNeedleScale), rotation);
+}
+
+static CGFloat LSRotationForHeading(CLLocationDegrees heading) {
+	return -heading * M_PI / 180.0;
+}
+
 static CLLocationDegrees LSHeadingDifference(CLLocationDegrees first, CLLocationDegrees second) {
 	CLLocationDegrees difference = fabs(first - second);
 	return MIN(difference, 360.0 - difference);
 }
-
-@class SBSafariIconImageView;
 
 @interface LSHeadingCoordinator : NSObject <CLLocationManagerDelegate> {
 	CLLocationManager *_locationManager;
@@ -111,7 +129,7 @@ static CLLocationDegrees LSHeadingDifference(CLLocationDegrees first, CLLocation
 	}
 
 	if (_lastHeading >= 0.0) {
-		[subscriber ls_applyHeading:_lastHeading];
+		[subscriber ls_applyRotation:LSRotationForHeading(_lastHeading)];
 	}
 }
 
@@ -163,11 +181,12 @@ static CLLocationDegrees LSHeadingDifference(CLLocationDegrees first, CLLocation
 	if (_lastHeading >= 0.0 && LSHeadingDifference(heading, _lastHeading) < LSHeadingFilter) return;
 
 	_lastHeading = heading;
+	CGFloat rotation = LSRotationForHeading(heading);
 	for (SBSafariIconImageView *subscriber in _subscribers.allObjects) {
 		if (_snapNextHeading) {
-			[subscriber ls_setRotationImmediately:-heading * M_PI / 180.0];
+			[subscriber ls_setRotationImmediately:rotation];
 		} else {
-			[subscriber ls_applyHeading:heading];
+			[subscriber ls_applyRotation:rotation];
 		}
 	}
 	_snapNextHeading = NO;
@@ -184,21 +203,15 @@ static CLLocationDegrees LSHeadingDifference(CLLocationDegrees first, CLLocation
 	return NO;
 }
 
-- (void)dealloc {
-	[[NSNotificationCenter defaultCenter] removeObserver:self];
-	[_locationManager stopUpdatingHeading];
-	_locationManager.delegate = nil;
-	[_locationManager release];
-	[_subscribers release];
-	[super dealloc];
-}
-
 @end
 
 %subclass SBSafariIconImageView : SBLiveIconImageView
 
 %property (nonatomic, retain) UIImageView *needle;
 %property (nonatomic, retain) NSNumber *ls_pausedState;
+%property (nonatomic, retain) UIImage *ls_cachedImage;
+%property (nonatomic, retain) UIImage *ls_cachedOverlay;
+%property (nonatomic, retain) NSNumber *ls_cachedCornerRadius;
 
 - (UIImage *)squareContentsImage {
 	UIImage *image = LSBackgroundImage();
@@ -212,75 +225,52 @@ static CLLocationDegrees LSHeadingDifference(CLLocationDegrees first, CLLocation
 	CGSize size = image.size;
 	if (!LSIsValidSize(size)) return %orig;
 
-	if ([self respondsToSelector:@selector(_currentOverlayImage)]) {
-		UIImage *overlayImage = [self _currentOverlayImage];
+	CGFloat cornerRadius = self.continuousCornerRadius;
+	CGSize boundsSize = self.bounds.size;
+	BOOL hasValidBounds = LSIsValidSize(boundsSize);
+	if (hasValidBounds) cornerRadius *= size.width / boundsSize.width;
+
+	BOOL usesOverlay = [self respondsToSelector:@selector(_currentOverlayImage)];
+	UIImage *overlayImage = usesOverlay ? [self _currentOverlayImage] : nil;
+
+	// The corner radius and overlay change with layout, so only reuse an image made with the same ones.
+	if (self.ls_cachedImage && self.ls_cachedOverlay == overlayImage && self.ls_cachedCornerRadius.doubleValue == cornerRadius) {
+		return self.ls_cachedImage;
+	}
+
+	UIImage *result = nil;
+	if (usesOverlay) {
 		NSData *overlayData = overlayImage ? UIImageJPEGRepresentation(overlayImage, 1.0) : nil;
 		UIImage *maskImage = overlayData ? [UIImage imageWithData:overlayData] : nil;
 		if (!maskImage) return %orig;
 
 		CGImageRef maskRef = maskImage.CGImage;
 		CGImageRef mask = CGImageMaskCreate(CGImageGetWidth(maskRef),
-														  CGImageGetHeight(maskRef),
-														  CGImageGetBitsPerComponent(maskRef),
-														  CGImageGetBitsPerPixel(maskRef),
-														  CGImageGetBytesPerRow(maskRef),
-														  CGImageGetDataProvider(maskRef),
-														  NULL,
-														  false);
+											CGImageGetHeight(maskRef),
+											CGImageGetBitsPerComponent(maskRef),
+											CGImageGetBitsPerPixel(maskRef),
+											CGImageGetBytesPerRow(maskRef),
+											CGImageGetDataProvider(maskRef),
+											NULL,
+											false);
 		CGImageRef masked = mask ? CGImageCreateWithMask(image.CGImage, mask) : nil;
 		if (mask) CGImageRelease(mask);
 		if (!masked) return %orig;
 
-		UIImage *maskedImage = [UIImage imageWithCGImage:masked scale:image.scale orientation:image.imageOrientation];
+		result = LSRoundedImage(masked, size, image.scale, cornerRadius);
+		if (!result) result = [UIImage imageWithCGImage:masked scale:image.scale orientation:image.imageOrientation];
 		CGImageRelease(masked);
-
-		CALayer *maskedLayer = [CALayer layer];
-		maskedLayer.frame = CGRectMake(0.0, 0.0, size.width, size.height);
-		maskedLayer.contents = (id)maskedImage.CGImage;
-		maskedLayer.masksToBounds = YES;
-		if ([maskedLayer respondsToSelector:@selector(setCornerCurve:)]) {
-			maskedLayer.cornerCurve = kCACornerCurveContinuous;
-		}
-
-		CGFloat cornerRadius = self.continuousCornerRadius;
-		CGSize boundsSize = self.bounds.size;
-		if (LSIsValidSize(boundsSize)) {
-			CGFloat factor = size.width / boundsSize.width;
-			if (isfinite(factor) && factor > 0.0) cornerRadius *= factor;
-		}
-		maskedLayer.cornerRadius = cornerRadius;
-
-		UIGraphicsBeginImageContextWithOptions(size, NO, image.scale);
-		[maskedLayer renderInContext:UIGraphicsGetCurrentContext()];
-		UIImage *roundedMaskedImage = UIGraphicsGetImageFromCurrentImageContext();
-		UIGraphicsEndImageContext();
-
-		UIImage *result = roundedMaskedImage ?: maskedImage;
-		return result;
+	} else {
+		result = LSRoundedImage(image.CGImage, size, image.scale, cornerRadius) ?: image;
 	}
 
-	CALayer *imageLayer = [CALayer layer];
-	imageLayer.frame = CGRectMake(0.0, 0.0, size.width, size.height);
-	imageLayer.contents = (id)image.CGImage;
-	imageLayer.masksToBounds = YES;
-	if ([imageLayer respondsToSelector:@selector(setCornerCurve:)]) {
-		imageLayer.cornerCurve = kCACornerCurveContinuous;
+	// Before layout the corner radius isn't final, so don't keep that image.
+	if (hasValidBounds) {
+		self.ls_cachedImage = result;
+		self.ls_cachedOverlay = overlayImage;
+		self.ls_cachedCornerRadius = [NSNumber numberWithDouble:cornerRadius];
 	}
-
-	CGFloat cornerRadius = self.continuousCornerRadius;
-	CGSize boundsSize = self.bounds.size;
-	if (LSIsValidSize(boundsSize)) {
-		CGFloat factor = size.width / boundsSize.width;
-		if (isfinite(factor) && factor > 0.0) cornerRadius *= factor;
-	}
-	imageLayer.cornerRadius = cornerRadius;
-
-	UIGraphicsBeginImageContextWithOptions(size, NO, image.scale);
-	[imageLayer renderInContext:UIGraphicsGetCurrentContext()];
-	UIImage *roundedImage = UIGraphicsGetImageFromCurrentImageContext();
-	UIGraphicsEndImageContext();
-
-	return roundedImage ?: image;
+	return result;
 }
 
 - (void)setIcon:(id)icon location:(long long)location animated:(BOOL)animated {
@@ -293,18 +283,14 @@ static CLLocationDegrees LSHeadingDifference(CLLocationDegrees first, CLLocation
 			needleView.contentMode = UIViewContentModeScaleAspectFit;
 			needleView.bounds = CGRectMake(0.0, 0.0, self.bounds.size.width, self.bounds.size.height);
 			needleView.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
-			CGAffineTransform scale = CGAffineTransformMakeScale(LSNeedleScale, LSNeedleScale);
-			CGAffineTransform rotation = CGAffineTransformMakeRotation(LSDefaultNeedleRotation);
-			needleView.transform = CGAffineTransformConcat(scale, rotation);
+			needleView.transform = LSNeedleTransform(LSDefaultNeedleRotation);
 			self.needle = needleView;
 			[needleView release];
 			[self addSubview:self.needle];
 		}
 	}
 
-	if (self.window && !self.ls_pausedState.boolValue) {
-		[[LSHeadingCoordinator sharedCoordinator] addSubscriber:self];
-	}
+	[self ls_updateSubscription];
 }
 
 - (void)layoutSubviews {
@@ -313,9 +299,7 @@ static CLLocationDegrees LSHeadingDifference(CLLocationDegrees first, CLLocation
 	if (isfinite(cornerRadius) && cornerRadius > 0.0) {
 		self.layer.masksToBounds = YES;
 		self.layer.cornerRadius = cornerRadius;
-		if ([self.layer respondsToSelector:@selector(setCornerCurve:)]) {
-			self.layer.cornerCurve = kCACornerCurveContinuous;
-		}
+		self.layer.cornerCurve = kCACornerCurveContinuous;
 	}
 
 	if (!self.needle) return;
@@ -328,21 +312,18 @@ static CLLocationDegrees LSHeadingDifference(CLLocationDegrees first, CLLocation
 
 - (void)didMoveToWindow {
 	%orig;
-	if (self.window && !self.ls_pausedState.boolValue) {
-		[[LSHeadingCoordinator sharedCoordinator] addSubscriber:self];
-	} else {
-		[[LSHeadingCoordinator sharedCoordinator] removeSubscriber:self];
-	}
+	[self ls_updateSubscription];
 }
 
 - (void)setPaused:(BOOL)paused {
 	%orig;
 	self.ls_pausedState = [NSNumber numberWithBool:paused];
-	if (paused || !self.window) {
-		[[LSHeadingCoordinator sharedCoordinator] removeSubscriber:self];
-	} else {
-		[[LSHeadingCoordinator sharedCoordinator] addSubscriber:self];
-	}
+	[self ls_updateSubscription];
+}
+
+- (void)updateAnimatingState {
+	%orig;
+	[self ls_updateSubscription];
 }
 
 - (void)prepareForReuse {
@@ -351,53 +332,48 @@ static CLLocationDegrees LSHeadingDifference(CLLocationDegrees first, CLLocation
 }
 
 %new
-- (void)ls_applyHeading:(CLLocationDegrees)heading {
-	[self ls_applyRotation:-heading * M_PI / 180.0];
+- (void)ls_updateSubscription {
+	LSHeadingCoordinator *coordinator = [LSHeadingCoordinator sharedCoordinator];
+	if (self.window && !self.ls_pausedState.boolValue && [self isAnimationAllowed]) {
+		[coordinator addSubscriber:self];
+	} else {
+		[coordinator removeSubscriber:self];
+	}
 }
 
 %new
 - (void)ls_applyRotation:(CGFloat)rotation {
 	if (!self.needle || ![self isAnimationAllowed]) return;
 
-	CGAffineTransform scale = CGAffineTransformMakeScale(LSNeedleScale, LSNeedleScale);
-	CGAffineTransform rotationTransform = CGAffineTransformMakeRotation(rotation);
-	CGAffineTransform transform = CGAffineTransformConcat(scale, rotationTransform);
-	CALayer *needleLayer = self.needle.layer;
-	CALayer *presentationLayer = needleLayer.presentationLayer;
-	CGAffineTransform currentTransform = presentationLayer ? presentationLayer.affineTransform : needleLayer.affineTransform;
+	CGAffineTransform transform = LSNeedleTransform(rotation);
+	if (CGAffineTransformEqualToTransform(self.needle.transform, transform)) return;
 
-	[CATransaction begin];
-	[CATransaction setDisableActions:YES];
-	needleLayer.affineTransform = transform;
-	[CATransaction commit];
-
-	CABasicAnimation *animation = [CABasicAnimation animationWithKeyPath:@"affineTransform"];
-	animation.fromValue = [NSValue valueWithCGAffineTransform:currentTransform];
-	animation.toValue = [NSValue valueWithCGAffineTransform:transform];
-	animation.duration = 0.18;
-	animation.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
-	[needleLayer addAnimation:animation forKey:@"LSHeadingAnimation"];
+	// UIKit blends overlapping animations, so the needle keeps its speed between heading updates.
+	[UIView animateWithDuration:LSNeedleAnimationDuration
+						  delay:0.0
+						options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionCurveEaseInOut
+					 animations:^{
+		self.needle.transform = transform;
+	} completion:nil];
 }
 
 %new
 - (void)ls_setRotationImmediately:(CGFloat)rotation {
 	if (!self.needle) return;
 
-	CGAffineTransform scale = CGAffineTransformMakeScale(LSNeedleScale, LSNeedleScale);
-	CGAffineTransform rotationTransform = CGAffineTransformMakeRotation(rotation);
-	CALayer *needleLayer = self.needle.layer;
-	[needleLayer removeAnimationForKey:@"LSHeadingAnimation"];
-
-	[CATransaction begin];
-	[CATransaction setDisableActions:YES];
-	needleLayer.affineTransform = CGAffineTransformConcat(scale, rotationTransform);
-	[CATransaction commit];
+	[self.needle.layer removeAllAnimations];
+	[UIView performWithoutAnimation:^{
+		self.needle.transform = LSNeedleTransform(rotation);
+	}];
 }
 
 - (void)dealloc {
 	[[LSHeadingCoordinator sharedCoordinator] removeSubscriber:self];
 	self.needle = nil;
 	self.ls_pausedState = nil;
+	self.ls_cachedImage = nil;
+	self.ls_cachedOverlay = nil;
+	self.ls_cachedCornerRadius = nil;
 	%orig;
 }
 
